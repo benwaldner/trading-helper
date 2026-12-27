@@ -52,13 +52,16 @@ export class TradeManager {
   // TradesDao catches storage errors. Never clear a pending order merely
   // because its mutation ran, or reuse its acknowledgement for a later coin.
   #saveTrade(...args: Parameters<TradesDao[`update`]>): void {
-    const saved = this.tradesDao.update(...args);
+    this.#recordExecution(this.tradesDao.update(...args));
+  }
+
+  #recordExecution(saved: boolean, swapLeg = false): void {
     const execution = this.#execution;
     this.#execution = undefined;
-    if (!execution || !this.exchange.confirmMarketOrder) return;
+    if (!execution || (!swapLeg && !this.exchange.confirmMarketOrder)) return;
     if (!saved)
       throw new Error(`Order not recorded. Check PendingMarketOrder.`);
-    this.#updateBalances(execution);
+    this.#updateBalances(execution, swapLeg);
   }
 
   static default(): TradeManager {
@@ -262,7 +265,7 @@ export class TradeManager {
 
     Log.info(`Swapping in 2 steps through ${this.#config.StableCoin}.\n`);
 
-    this.#saveTrade(src, (tm) => {
+    const sourceSaved = this.tradesDao.update(src, (tm) => {
       const origTr = tm.tradeResult;
       const trChunk = origTr.getChunk(chunkSize);
       const sellResult = this.exchange.marketSell(srcSymbol, trChunk.quantity);
@@ -274,6 +277,7 @@ export class TradeManager {
       const actualChunkSize = sellResult.quantity / origTr.quantity;
 
       gainedBudget = sellResult.gained;
+      this.#balance += gainedBudget;
       prevFee = sellResult.commission + origTr.commission * actualChunkSize;
       chunkCost = origTr.paid * actualChunkSize;
 
@@ -290,6 +294,7 @@ export class TradeManager {
       return tm;
     });
 
+    this.#recordExecution(sourceSaved, true);
     if (!gainedBudget) {
       Log.info(`No budget to buy the ${tgt}`);
       return;
@@ -306,7 +311,8 @@ export class TradeManager {
 
     // apply previous fees and the real chunk cost
     this.#execution = buyResult;
-    this.#saveTrade(
+    this.#balance -= buyResult.paid;
+    const targetSaved = this.tradesDao.update(
       tgt,
       (tm) => {
         if (tm.currentValue) {
@@ -338,8 +344,8 @@ export class TradeManager {
       },
     );
 
-    // Refetch fees budget
-    // TODO: replenish fees in between the swap
+    this.#recordExecution(targetSaved, true);
+    // Refresh only after both legs. Never spend the sale proceeds on a fee order mid-swap.
     this.configDao.update((config: Config): Config | undefined => {
       this.#config = config;
       this.#reFetchFeesBudget();
@@ -448,7 +454,7 @@ export class TradeManager {
     }
   }
 
-  #updateBalances(execution?: TradeResult): void {
+  #updateBalances(execution?: TradeResult, swapLeg = false): void {
     const balanceChanged = !!(this.#balance - this.#config.StableBalance);
 
     if (balanceChanged) {
@@ -476,6 +482,7 @@ export class TradeManager {
     }
 
     if (execution) this.exchange.confirmMarketOrder?.(execution);
+    if (swapLeg) return;
 
     if (balanceChanged) {
       // Refetch fees budget

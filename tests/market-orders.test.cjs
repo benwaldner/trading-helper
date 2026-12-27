@@ -110,7 +110,13 @@ function fixture(response) {
       return {
         getResponseCode: () => 200,
         getContentText: () =>
-          typeof response === "string" ? response : JSON.stringify(response),
+          typeof response === "string"
+            ? response
+            : JSON.stringify(
+                typeof response === "function"
+                  ? response(requests.length)
+                  : response,
+              ),
       };
     },
   };
@@ -144,7 +150,12 @@ function fixture(response) {
       : { balances: [{ asset: "USDT", free: "100" }] };
   const dao = new TradesDao(store);
   const manager = new TradeManager(
-    { get: () => ({ BTC: { currentPrice: 10, precision: 3 } }) },
+    {
+      get: () => ({
+        BTC: { currentPrice: 10, precision: 3 },
+        ETH: { currentPrice: 10, precision: 3 },
+      }),
+    },
     dao,
     {},
     config,
@@ -479,4 +490,56 @@ test("fees cannot overdraw an otherwise fully funded purchase", () => {
   assert.equal(f.dao.get("BTC"), undefined);
   assert.equal(f.exchange.getBalance("USDT"), 20);
   assert.ok(f.props.has("PendingMarketOrder"));
+});
+
+function swapFixture(second) {
+  const f = fixture((n) => (n === 1 ? { ...order, side: "SELL" } : second));
+  f.dao.update("BTC", null, () => TradeMemo.newManual(symbol, 2, 18));
+  return f;
+}
+
+test("swap preserves sale proceeds if the second leg is uncertain", () => {
+  const f = swapFixture({
+    ...order,
+    symbol: "ETHUSDT",
+    status: "PARTIALLY_FILLED",
+  });
+  assert.throws(() => f.manager.swap("BTC", "ETH"), /Failed to swap/);
+  assert.equal(f.cfg.StableBalance, 120);
+  assert.equal(f.dao.get("BTC"), undefined);
+  assert.equal(f.dao.get("ETH"), undefined);
+  assert.equal(f.requests.length, 2);
+  assert.ok(f.props.has("PendingMarketOrder"));
+});
+
+test("swap persists unspent quote currency without a fee order between legs", () => {
+  const f = swapFixture({
+    ...order,
+    symbol: "ETHUSDT",
+    cummulativeQuoteQty: "19.99",
+    fills: [{ ...fill, price: "9.995" }],
+  });
+  f.cfg.AutoReplenishFees = true;
+  const balances = [];
+  f.config.updateWithRetry = (fn) => {
+    f.config.update(fn);
+    balances.push(f.cfg.StableBalance);
+    return f.cfg;
+  };
+  f.manager.swap("BTC", "ETH");
+  assert.deepEqual(balances, [120, 100.01]);
+  assert.equal(f.dao.get("ETH").tradeResult.quantity, 2);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.props.size, 0);
+});
+
+test("a failed sale balance write stops the swap before its second leg", () => {
+  const f = swapFixture({ ...order, symbol: "ETHUSDT" });
+  f.config.updateWithRetry = () => {
+    throw new Error("storage full");
+  };
+  assert.throws(() => f.manager.swap("BTC", "ETH"), /storage full/);
+  assert.equal(f.requests.length, 1);
+  assert.ok(f.props.has("PendingMarketOrder"));
+  assert.equal(f.dao.get("ETH"), undefined);
 });
