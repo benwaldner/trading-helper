@@ -73,7 +73,7 @@ export class TradeResult {
   }
 
   getChunk(size: number): TradeResult {
-    if (size <= 0 || size > 1) {
+    if (!Number.isFinite(size) || size <= 0 || size > 1) {
       throw new Error(`Chunk size must be a value between 0 and 1.`);
     }
     const chunkQty = this.quantity * size;

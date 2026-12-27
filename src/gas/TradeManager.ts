@@ -47,6 +47,19 @@ export class TradeManager {
   #balance = 0;
   #optimalInvestRatio = 0;
   #step = -1;
+  #execution?: TradeResult;
+
+  // TradesDao catches storage errors. Never clear a pending order merely
+  // because its mutation ran, or reuse its acknowledgement for a later coin.
+  #saveTrade(...args: Parameters<TradesDao[`update`]>): void {
+    const saved = this.tradesDao.update(...args);
+    const execution = this.#execution;
+    this.#execution = undefined;
+    if (!execution || !this.exchange.confirmMarketOrder) return;
+    if (!saved)
+      throw new Error(`Order not recorded. Check PendingMarketOrder.`);
+    this.#updateBalances(execution);
+  }
 
   static default(): TradeManager {
     const configDao = new ConfigDao(DefaultStore);
@@ -97,7 +110,7 @@ export class TradeManager {
       .filter((tm) => !tm.stateIs(TradeState.BUY))
       .sort(tmSorter)
       .forEach((tm) => {
-        this.tradesDao.update(tm.getCoinName(), (t) => this.#checkTrade(t));
+        this.#saveTrade(tm.getCoinName(), (t) => this.#checkTrade(t));
       });
 
     // Interim balances update after previous operations
@@ -167,40 +180,20 @@ export class TradeManager {
 
   sellAll(): void {
     this.#prepare();
-    this.tradesDao.iterate((t) => this.#sell(t), TradeState.BOUGHT);
+    for (const tm of this.tradesDao.getList(TradeState.BOUGHT)) {
+      this.#saveTrade(tm.getCoinName(), (t) =>
+        t.stateIs(TradeState.BOUGHT) ? this.#sell(t) : undefined,
+      );
+    }
     this.#updateBalances();
   }
 
   sell(coin: CoinName, chunkSize = 1): void {
     this.#prepare();
 
-    this.tradesDao.update(
+    this.#saveTrade(
       coin,
-      (tm) => {
-        if (chunkSize === 1) {
-          return this.#sell(tm);
-        }
-
-        const origTr = tm.tradeResult;
-        const trChunk = tm.tradeResult.getChunk(chunkSize);
-        tm.tradeResult = trChunk;
-
-        const r = this.#sell(tm);
-
-        if (!r.stateIs(TradeState.SOLD)) {
-          Log.info(
-            `Couldn't sell ${coin}, attempted chunk: ${trChunk.toString()}`,
-          );
-          return;
-        }
-        // Calculate actual remaining chunk size based on the actually sold chunk
-        const remainingSize = 1 - r.tradeResult.soldQty / origTr.quantity;
-        tm.tradeResult = origTr.getChunk(remainingSize);
-        tm.setState(TradeState.BOUGHT);
-        tm.deleted = false;
-        Log.info(`\n${prettyPrintTradeMemo(tm)}\n`);
-        return tm;
-      },
+      (tm) => this.#sell(tm, chunkSize),
       () => {
         Log.info(`${coin} not found in portfolio.`);
         return null;
@@ -269,7 +262,7 @@ export class TradeManager {
 
     Log.info(`Swapping in 2 steps through ${this.#config.StableCoin}.\n`);
 
-    this.tradesDao.update(src, (tm) => {
+    this.#saveTrade(src, (tm) => {
       const origTr = tm.tradeResult;
       const trChunk = origTr.getChunk(chunkSize);
       const sellResult = this.exchange.marketSell(srcSymbol, trChunk.quantity);
@@ -277,13 +270,14 @@ export class TradeManager {
         throw new Error(`Failed to sell ${src} into ${tgt}: ${sellResult.msg}`);
       }
 
+      this.#execution = sellResult;
       const actualChunkSize = sellResult.quantity / origTr.quantity;
 
       gainedBudget = sellResult.gained;
       prevFee = sellResult.commission + origTr.commission * actualChunkSize;
       chunkCost = origTr.paid * actualChunkSize;
 
-      if (chunkSize === 1) {
+      if (actualChunkSize === 1) {
         tm.deleted = true;
       } else {
         // Calculate actual remaining chunk size based on the actually sold chunk
@@ -311,7 +305,8 @@ export class TradeManager {
     }
 
     // apply previous fees and the real chunk cost
-    this.tradesDao.update(
+    this.#execution = buyResult;
+    this.#saveTrade(
       tgt,
       (tm) => {
         if (tm.currentValue) {
@@ -453,7 +448,7 @@ export class TradeManager {
     }
   }
 
-  #updateBalances(): void {
+  #updateBalances(execution?: TradeResult): void {
     const balanceChanged = !!(this.#balance - this.#config.StableBalance);
 
     if (balanceChanged) {
@@ -480,6 +475,8 @@ export class TradeManager {
       );
     }
 
+    if (execution) this.exchange.confirmMarketOrder?.(execution);
+
     if (balanceChanged) {
       // Refetch fees budget
       this.configDao.update((config: Config): Config | undefined => {
@@ -493,10 +490,11 @@ export class TradeManager {
     // Replenish fees budget
     // Check if AutoReplenishFeesBudget is enabled
     if (balanceChanged && this.#config.AutoReplenishFees) {
+      let replenished: TradeResult | undefined;
       this.configDao.update((config: Config): Config | undefined => {
         this.#config = config;
         try {
-          this.#replenishFeesBudget();
+          replenished = this.#replenishFeesBudget();
         } catch (e) {
           Log.alert(
             `ℹ️ "Replenish fees budget" feature was disabled. Check manually and re-enable if the issue is resolved.`,
@@ -506,6 +504,7 @@ export class TradeManager {
         }
         return this.#config;
       });
+      if (replenished) this.exchange.confirmMarketOrder?.(replenished);
     }
 
     if (balanceChanged) {
@@ -513,7 +512,7 @@ export class TradeManager {
     }
   }
 
-  #replenishFeesBudget(): void {
+  #replenishFeesBudget(): TradeResult | undefined {
     if (this.#balance <= MIN_BUY) return;
 
     const feesBudget = this.#config.FeesBudget;
@@ -559,6 +558,7 @@ export class TradeManager {
       curCover,
       budgetNeeded,
     });
+    return tr;
   }
 
   #handleBuySignals(signals: Signal[]) {
@@ -751,7 +751,7 @@ export class TradeManager {
     const newTm = new TradeMemo(new TradeResult(symbol));
     newTm.setSignalMetadata(signal);
 
-    this.tradesDao.update(
+    this.#saveTrade(
       signal.coin,
       (curTm) => {
         if (!join && curTm.currentValue) {
@@ -767,10 +767,11 @@ export class TradeManager {
     );
   }
 
-  #buy(tm: TradeMemo, cost: number): TradeMemo {
+  #buy(tm: TradeMemo, cost: number): TradeMemo | undefined {
     const symbol = tm.tradeResult.symbol;
     const tradeResult = this.exchange.marketBuy(symbol, cost);
     if (tradeResult.fromExchange) {
+      this.#execution = tradeResult;
       // any actions should not affect changing the state to BOUGHT in the end
       try {
         this.#balance -= tradeResult.paid;
@@ -790,15 +791,15 @@ export class TradeManager {
     } else {
       Log.debug(tradeResult);
       Log.debug(tm);
-      tm.resetState();
       Log.alert(
         `⚠️ An issue happened while buying ${symbol}: ${tradeResult.msg}`,
       );
+      return; // Leave any existing memo untouched, including a previous sale.
     }
     return tm;
   }
 
-  #sell(tm: TradeMemo): TradeMemo {
+  #sell(tm: TradeMemo, chunkSize = 1): TradeMemo {
     if (tm.tradeResult.quantity <= 0) {
       Log.alert(
         `⚠️ Can't sell ${tm.getCoinName()}. Current value is 0. The asset will be removed.`,
@@ -807,12 +808,20 @@ export class TradeManager {
       return tm;
     }
 
-    const entry = tm.tradeResult;
+    const position = tm.tradeResult;
+    const requested = chunkSize === 1 ? position : position.getChunk(chunkSize);
     const coin = tm.getCoinName();
     const symbol = new ExchangeSymbol(coin, this.#config.StableCoin);
-    const exit = this.exchange.marketSell(symbol, entry.quantity);
+    const exit = this.exchange.marketSell(symbol, requested.quantity);
     if (exit.fromExchange) {
-      // any actions should not affect changing the state to SOLD in the end
+      this.#execution = exit;
+      // Lot-size rounding can leave a balance even on a full sell request.
+      // Charge only the cost and commission attributable to the actual sale.
+      const remaining = position.quantity - exit.quantity;
+      const entry =
+        remaining > 0
+          ? position.getChunk(exit.quantity / position.quantity)
+          : position;
       try {
         this.#balance += exit.gained;
         const fee = this.#processSellFee(entry, exit);
@@ -851,10 +860,15 @@ export class TradeManager {
       } catch (e) {
         Log.error(e);
       } finally {
-        tm.tradeResult = exit;
+        if (remaining > 0) {
+          tm.tradeResult = position.getChunk(remaining / position.quantity);
+          tm.setState(TradeState.BOUGHT);
+        } else {
+          tm.tradeResult = exit;
+          tm.setState(TradeState.SOLD);
+          tm.deleted = isNode;
+        }
         Log.debug(tm);
-        tm.setState(TradeState.SOLD);
-        tm.deleted = isNode;
       }
     } else {
       Log.debug(exit);

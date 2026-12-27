@@ -3,6 +3,7 @@
     "version": "4.4.8",
     "description": "",
     "scripts": {
+        "test": "node tests/market-orders.test.cjs",
         "glogin": "clasp login",
         "glogout": "clasp logout",
         "gcreate": "clasp create --title trading-helper --type standalone --rootDir ./apps-script",

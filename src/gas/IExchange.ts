@@ -1,6 +1,8 @@
 import { type ExchangeSymbol, type TradeResult } from "../lib";
 
 export interface IExchange {
+  confirmMarketOrder?: (order: TradeResult) => void;
+
   getBalance: (assetName: string) => number;
 
   marketBuy: (symbol: ExchangeSymbol, cost: number) => TradeResult;

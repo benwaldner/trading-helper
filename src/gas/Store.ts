@@ -33,6 +33,7 @@ export abstract class CommonStore {
 
   protected abstract lockService: {
     getScriptLock: () => {
+      hasLock: () => boolean;
       waitLock: (n: number) => void;
       releaseLock: () => void;
     };
@@ -40,21 +41,23 @@ export abstract class CommonStore {
 
   update<T>(key, mutateFn): T | undefined {
     const lock = this.lockService?.getScriptLock();
+    const ownsLock = lock && !lock.hasLock();
     const lockError = `${LOCK_TIMEOUT}: Could not update the storage property '${key}' as another process is holding the access. Please, try again.`;
     const storeLock = `${key}_STORE_LOCK`;
     try {
-      lock?.waitLock(DEFAULT_WAIT_LOCK);
+      if (ownsLock) lock.waitLock(DEFAULT_WAIT_LOCK);
     } catch (e) {
       throw new Error(lockError);
     }
-    if (!isNode) {
-      if (CacheProxy.get(storeLock)) {
-        throw new Error(`${storeLock}: ${lockError}`);
-      }
-      // ensure not locked for 30+ sec
-      CacheProxy.put(storeLock, `true`, 30);
-    }
+    let marked = false;
     try {
+      if (!isNode) {
+        if (CacheProxy.get(storeLock)) {
+          throw new Error(`${storeLock}: ${lockError}`);
+        }
+        CacheProxy.put(storeLock, `true`, 30);
+        marked = true;
+      }
       const curValue = this.get(key);
       const newValue = mutateFn(curValue);
       if (newValue === StoreNoOp) {
@@ -69,16 +72,19 @@ export abstract class CommonStore {
       return newValue;
     } finally {
       try {
-        if (!isNode) {
-          CacheProxy.remove(storeLock);
+        try {
+          if (marked) CacheProxy.remove(storeLock);
+        } finally {
+          if (ownsLock) {
+            execute({
+              attempts: 2,
+              interval: 100,
+              runnable: () => {
+                lock.releaseLock();
+              },
+            });
+          }
         }
-        execute({
-          attempts: 2,
-          interval: 100,
-          runnable: () => {
-            lock?.releaseLock();
-          },
-        });
       } catch (e) {
         Log.error(
           new Error(
@@ -253,6 +259,12 @@ export class CachedStore extends CommonStore implements IStore {
       return value;
     }
 
+    // A cached acknowledgement alone cannot authorize another market order.
+    if (key === `Trades` || key === `Config`) {
+      this.#store.set(key, value);
+      this.#cache.put(key, JSON.stringify(value));
+      return value;
+    }
     this.#cache.put(key, JSON.stringify(value));
     const synced = this.#cache.get(`${key}_synced`);
     if (!synced) {

@@ -38,12 +38,13 @@ export class TradesDao {
     coinName: string,
     mutateFn: (tm: TradeMemo) => TradeMemo | undefined | null,
     notFoundFn?: () => TradeMemo | undefined | null,
-  ): void {
+  ): boolean {
+    let changed = false;
     coinName = coinName.trim().toUpperCase();
 
     if (!coinName) {
       Log.info(`Empty coin name. Operation skipped.`);
-      return;
+      return false;
     }
 
     try {
@@ -61,6 +62,7 @@ export class TradesDao {
         if (!changedTrade) {
           return StoreNoOp;
         }
+        changed = true;
         if (changedTrade.deleted) {
           delete trades[coinName];
         } else {
@@ -70,11 +72,13 @@ export class TradesDao {
         // TODO: double check why deleting is important
         return Object.keys(trades).length ? trades : StoreDeleteProp;
       });
+      return changed;
     } catch (e) {
       const suppressedMsg = new RegExp(LOCK_TIMEOUT, `gi`);
       const logFn = e.message.match(suppressedMsg) ? `info` : `alert`;
       Log[logFn](`⚠️ ${coinName}: Failed to process. Error: ${e.message}`);
       Log.debug(e.stack);
+      return false;
     }
   }
 

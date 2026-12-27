@@ -1,3 +1,4 @@
+import { marketReceipt, type MarketSide } from "./MarketReceipt";
 import { Log } from "./Common";
 import {
   type ExchangeSymbol,
@@ -23,6 +24,19 @@ export class Binance implements IExchange {
   readonly #cloudURL: string;
 
   #curServerId: number;
+  readonly #receipts = new WeakMap<TradeResult, string>();
+
+  // Only release the exact order whose memo and balance were persisted.
+  confirmMarketOrder(order: TradeResult): void {
+    if (order.dryRun) return;
+    const marker = this.#receipts.get(order);
+    const props = PropertiesService.getScriptProperties();
+    if (!marker || props.getProperty(`PendingMarketOrder`) !== marker) {
+      throw new Error(`Pending market order does not match the recorded trade`);
+    }
+    props.deleteProperty(`PendingMarketOrder`);
+    this.#receipts.delete(order);
+  }
 
   constructor(private readonly apiCfgProvider: APIConfigProvider) {
     this.serverIds = this.#shuffleServerIds();
@@ -100,9 +114,13 @@ export class Binance implements IExchange {
     Log.alert(
       `➕ Buying ${symbol.quantityAsset} for ${cost} ${symbol.priceAsset}`,
     );
-    const query = `symbol=${symbol}&type=MARKET&side=BUY&quoteOrderQty=${cost}`;
     try {
-      const tradeResult = this.marketTrade(symbol, query);
+      const tradeResult = this.marketTrade(symbol, `BUY`, cost);
+      if (tradeResult.cost > moneyAvailable) {
+        throw new Error(
+          `Cost and fees exceed available balance. Check PendingMarketOrder.`,
+        );
+      }
       tradeResult.paid = tradeResult.cost;
       this.#updateBalance(symbol.priceAsset, -tradeResult.cost);
       return tradeResult;
@@ -126,12 +144,11 @@ export class Binance implements IExchange {
       return this.#dryRunSell(symbol, qty);
     }
 
-    const query = `symbol=${symbol}&type=MARKET&side=SELL&quantity=${qty}`;
     Log.alert(
       `➖ Selling ${qty} ${symbol.quantityAsset} for ${symbol.priceAsset}`,
     );
     try {
-      const tradeResult = this.marketTrade(symbol, query);
+      const tradeResult = this.marketTrade(symbol, `SELL`, qty);
       tradeResult.gained = tradeResult.cost;
       tradeResult.soldPrice = tradeResult.avgPrice;
       this.#updateBalance(symbol.priceAsset, tradeResult.cost);
@@ -181,9 +198,47 @@ export class Binance implements IExchange {
     return getPrecision(+priceFilter.tickSize);
   }
 
-  marketTrade(symbol: ExchangeSymbol, query: string): TradeResult {
+  marketTrade(
+    symbol: ExchangeSymbol,
+    side: MarketSide,
+    amount: number,
+  ): TradeResult {
+    if (
+      (side !== `BUY` && side !== `SELL`) ||
+      !Number.isFinite(amount) ||
+      amount <= 0 ||
+      !/^[A-Z0-9]+$/.test(String(symbol))
+    ) {
+      throw new Error(`Invalid market order`);
+    }
+    const { key, secret } = this.#getAPIKeysOrDie();
+    const id = Utilities.getUuid();
+    const size = side === `BUY` ? `quoteOrderQty` : `quantity`;
+    const query = `symbol=${symbol}&type=MARKET&side=${side}&${size}=${amount}&newOrderRespType=FULL&newClientOrderId=${id}`;
+
+    // Write ahead of the POST. Keep the marker across script executions if the
+    // exchange may have accepted the order but we cannot verify the result.
+    const props = PropertiesService.getScriptProperties();
+    const pending = `PendingMarketOrder`;
+    const lock = LockService.getScriptLock();
+    const alreadyLocked = lock.hasLock();
+    if (!alreadyLocked) lock.waitLock(5000);
     try {
-      const { key, secret } = this.#getAPIKeysOrDie();
+      if (props.getProperty(pending) !== null) {
+        throw new Error(
+          `Check PendingMarketOrder against Binance before trading again`,
+        );
+      }
+      const marker = JSON.stringify({
+        id,
+        symbol: String(symbol),
+        side,
+        amount,
+      });
+      props.setProperty(pending, marker);
+      if (props.getProperty(pending) !== marker) {
+        throw new Error(`Could not record pending market order`);
+      }
       const order = this.fetch(
         () => `order?${this.#addSignature(query, secret)}`,
         {
@@ -191,22 +246,18 @@ export class Binance implements IExchange {
           headers: { "X-MBX-APIKEY": key },
         },
       );
-      Log.debug(order);
-      const tradeResult = new TradeResult(symbol);
-      const fills = Array.isArray(order.fills) ? order.fills : [];
-      const fees = this.#getFees(symbol, fills);
-      const toNumber = (v: any): number => {
-        const n = Number(v);
-        return Number.isFinite(n) ? n : 0;
-      };
-      const executedQty = toNumber(order.executedQty ?? order.origQty);
-      tradeResult.quantity = Math.max(0, executedQty - fees.origQty);
-      tradeResult.cost = Math.max(0, toNumber(order.cummulativeQuoteQty) - fees.quoteQty);
-      tradeResult.commission = fees.BNB;
-      tradeResult.fromExchange = true;
-      return tradeResult;
+      const result = marketReceipt(order, symbol, side, amount, id);
+      if (props.getProperty(pending) !== marker) {
+        throw new Error(`Pending market order changed during execution`);
+      }
+      this.#receipts.set(result, marker);
+      return result;
     } catch (e: any) {
-      throw new Error(`Failed to trade ${symbol}: ${e.message}`);
+      throw new Error(
+        `Failed to trade ${symbol}: ${e.message}. Check PendingMarketOrder.`,
+      );
+    } finally {
+      if (!alreadyLocked) lock.releaseLock();
     }
   }
 
@@ -302,31 +353,15 @@ export class Binance implements IExchange {
 
     Log.debug(feeRecs);
 
-    const fees = this.#getFees(symbol, feeRecs);
-    return { cost: totalCost, fees: { BNB: fees.BNB } };
-  }
-
-  #getFees(
-    symbol: ExchangeSymbol,
-    fills: any[] = [],
-  ): { BNB: number; origQty: number; quoteQty: number } {
-    const fees = { BNB: 0, origQty: 0, quoteQty: 0 };
-    fills.forEach((f) => {
-      if (!f) return;
-      const toNumber = (v: any): number => {
-        const n = Number(v);
-        return Number.isFinite(n) ? n : 0;
-      };
-      const commission = Math.max(0, toNumber(f.commission));
-      if (f.commissionAsset === `BNB`) {
-        fees.BNB += commission;
-      } else if (f.commissionAsset === symbol.quantityAsset) {
-        fees.origQty += commission;
-      } else if (f.commissionAsset === symbol.priceAsset) {
-        fees.quoteQty += commission;
+    const BNB = feeRecs.reduce((total, fee) => {
+      if (fee.commissionAsset !== `BNB`) return total;
+      const sum = total + fee.commission;
+      if (fee.commission < 0 || !Number.isFinite(sum)) {
+        throw new Error(`Invalid BNB commission in trade history`);
       }
-    });
-    return fees;
+      return sum;
+    }, 0);
+    return { cost: totalCost, fees: { BNB } };
   }
 
   #addSignature(data: string, secret: string): string {
@@ -358,7 +393,12 @@ export class Binance implements IExchange {
     options.muteHttpExceptions = true;
     return execute({
       interval: 200,
-      attempts: cloudURL ? 2 : this.serverIds.length * 4,
+      attempts:
+        options.method === `post`
+          ? 1
+          : cloudURL
+            ? 2
+            : this.serverIds.length * 4,
       runnable: () => {
         const server =
           cloudURL || `https://api${this.#curServerId}.binance.com/api/v3/`;
